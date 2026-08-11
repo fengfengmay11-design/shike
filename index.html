@@ -231,8 +231,8 @@ body{margin:0;background:#EAE3DB;font-family:"PingFang SC","Noto Sans SC","Helve
 .step-val{min-width:60px;text-align:center;font-size:16px;font-weight:800;color:var(--text)}
 .goal-unit{font-size:12px;color:var(--text3);padding-right:12px}
 .goal-presets{display:flex;gap:8px;margin:6px 0 16px}
-.preset{flex:1;text-align:center;padding:10px 4px;border:2px solid var(--border);border-radius:14px;font-size:12px;font-weight:700;color:var(--text2);cursor:pointer;line-height:1.45;transition:all .2s var(--ease)}
-.preset:active{border-color:var(--brand);color:var(--brand);background:var(--brand-lt)}
+.preset{flex:1;text-align:center;padding:10px 4px;border:2px solid var(--border);border-radius:14px;font-size:12px;font-weight:700;color:var(--text2);cursor:pointer;line-height:1.45;transition:all .2s var(--ease);user-select:none;-webkit-tap-highlight-color:transparent}
+.preset:active,.preset.selected{border-color:var(--brand);color:var(--brand);background:var(--brand-lt)}
 .prog-tag{font-size:11px;font-weight:700;color:rgba(255,255,255,.9);min-width:28px;flex-shrink:0}
 
 /* TabBar */
@@ -312,7 +312,7 @@ body{margin:0;background:#EAE3DB;font-family:"PingFang SC","Noto Sans SC","Helve
 </div>
 <button class="gen-btn" id="dateConfirmBtn" onclick="confirmDateRange()" style="margin-top:14px;opacity:0.5" disabled>确认</button>
 </div></div>
- <div id="goalMask" class="overlay hidden" onclick="if(event.target===this)closeGoal()"><div class="target-box" onclick="event.stopPropagation()"><div class="target-title">今日活动目标</div><div class="goal-row"><div class="goal-ico">🚶</div><div class="goal-label">每日步数</div><div class="stepper"><button class="step-btn" onclick="stepGoal(-500)">−</button><span class="step-val" id="goalStepVal">8000</span><button class="step-btn" onclick="stepGoal(500)">+</button></div></div><div class="goal-row"><div class="goal-ico">🔥</div><div class="goal-label">活动消耗</div><div class="stepper"><button class="step-btn" onclick="energyGoal(-50)">−</button><span class="step-val" id="goalEnergyVal">300</span><span class="goal-unit">kcal</span><button class="step-btn" onclick="energyGoal(50)">+</button></div></div><div class="goal-presets"><div class="preset" onclick="applyPreset(6000,200)">轻量<br>6000步 / 200</div><div class="preset" onclick="applyPreset(8000,300)">日常<br>8000步 / 300</div><div class="preset" onclick="applyPreset(10000,400)">积极<br>10000步 / 400</div></div><div class="target-btns"><div class="target-btn cancel" onclick="closeGoal()">取消</div><div class="target-btn ok" onclick="saveGoal()">保存目标</div></div></div></div>
+ <div id="goalMask" class="overlay hidden" onclick="if(event.target===this)closeGoal()"><div class="target-box" onclick="event.stopPropagation()"><div class="target-title">今日活动目标</div><div class="goal-row"><div class="goal-ico">🚶</div><div class="goal-label">每日步数</div><div class="stepper"><button class="step-btn" onclick="stepGoal(-500)">−</button><span class="step-val" id="goalStepVal">8000</span><button class="step-btn" onclick="stepGoal(500)">+</button></div></div><div class="goal-row"><div class="goal-ico">🔥</div><div class="goal-label">活动消耗</div><div class="stepper"><button class="step-btn" onclick="energyGoal(-50)">−</button><span class="step-val" id="goalEnergyVal">300</span><span class="goal-unit">kcal</span><button class="step-btn" onclick="energyGoal(50)">+</button></div></div><div class="goal-presets"><div class="preset" data-val="6000,200" onclick="applyPreset(6000,200)">轻量<br>6000步 / 200</div><div class="preset" data-val="8000,300" onclick="applyPreset(8000,300)">日常<br>8000步 / 300</div><div class="preset" data-val="10000,400" onclick="applyPreset(10000,400)">积极<br>10000步 / 400</div></div><div class="target-btns"><div class="target-btn cancel" onclick="closeGoal()">取消</div><div class="target-btn ok" onclick="saveGoal()">保存目标</div></div></div></div>
 <div id="mealMask" class="overlay hidden" onclick="if(event.target===this)closeMealDetail()"><div class="sheet"><div class="sheet-handle"></div><div class="sheet-head"><span class="sheet-title" id="mealTitle"></span><span class="sheet-kcal-badge" id="mealKcalBadge"></span><span class="sheet-shut" onclick="closeMealDetail()">✕</span></div><div class="detail-row"><span class="detail-icon">🍽️</span><div class="detail-body"><span class="detail-k">所属菜系</span><span class="detail-v" id="mealCuisine"></span></div></div><div class="detail-row"><span class="detail-icon">🍚</span><div class="detail-body"><span class="detail-k">主食</span><span class="detail-v" id="mealStaple"></span></div></div><div class="detail-row"><span class="detail-icon">🥗</span><div class="detail-body"><span class="detail-k">配菜</span><span class="detail-v" id="mealDishes"></span></div></div><div class="detail-reason" id="mealReason"></div><div class="detail-canteen hidden" id="mealCanteenSrc"></div><div class="detail-note" id="mealNote"></div><div id="mealExplain" style="display:none;margin-top:10px;padding:14px;background:#F9F7F4;border-radius:14px"></div>
 <div id="mealNutritionAI" style="margin-top:10px;padding:14px;background:linear-gradient(135deg,#F0F4FF,#FFF5F0);border-radius:14px;border-left:3px solid var(--brand)">
 <div style="font-size:12px;font-weight:700;color:var(--brand);margin-bottom:6px;display:flex;align-items:center;gap:4px">🤖 AI 营养分析<span id="nutritionLoading" style="display:none;font-size:10px;color:var(--text3);font-weight:400">分析中…</span></div>
@@ -982,8 +982,8 @@ var SCHOOLS_FULL = [{"n": "\u897f\u5b89\u4ea4\u901a\u5927\u5b66", "c": ["\u5174\
 // ── 全局状态 ──
 var curStatus = 'normal';
 // 构建元数据：部署后用户可在控制台 / 页面校验“看到的是不是最新版本”
-var BUILD_VERSION = '2026.08.11-ai-natural';
-var BUILD_TIME = '2026-08-11T11:35:00+08:00';
+var BUILD_VERSION = '2026.08.11-preset-fix';
+var BUILD_TIME = '2026-08-11T14:40:00+08:00';
 try { if (typeof console !== 'undefined') console.log('[每日食堂] build', BUILD_VERSION, BUILD_TIME); } catch (e) {}
 var userIdentity = '';
 var userOrg = '';
@@ -4217,6 +4217,16 @@ function editTarget(e) {
 function refreshGoalModal() {
   var a = document.getElementById('goalStepVal'); if (a) a.textContent = goalStepTmp;
   var b = document.getElementById('goalEnergyVal'); if (b) b.textContent = goalEnergyTmp;
+  // 高亮匹配的预设按钮
+  var presets = document.querySelectorAll('.preset');
+  for (var i = 0; i < presets.length; i++) {
+    var ps = presets[i].getAttribute('data-val');
+    if (ps && ps === goalStepTmp + ',' + goalEnergyTmp) {
+      presets[i].classList.add('selected');
+    } else {
+      presets[i].classList.remove('selected');
+    }
+  }
 }
 function stepGoal(d) {
   goalStepTmp = Math.max(1000, goalStepTmp + d);
