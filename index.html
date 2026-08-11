@@ -982,8 +982,8 @@ var SCHOOLS_FULL = [{"n": "\u897f\u5b89\u4ea4\u901a\u5927\u5b66", "c": ["\u5174\
 // ── 全局状态 ──
 var curStatus = 'normal';
 // 构建元数据：部署后用户可在控制台 / 页面校验“看到的是不是最新版本”
-var BUILD_VERSION = '2026.08.11-realism2';
-var BUILD_TIME = '2026-08-10T12:05:00+08:00';
+var BUILD_VERSION = '2026.08.11-ai-natural';
+var BUILD_TIME = '2026-08-11T11:35:00+08:00';
 try { if (typeof console !== 'undefined') console.log('[每日食堂] build', BUILD_VERSION, BUILD_TIME); } catch (e) {}
 var userIdentity = '';
 var userOrg = '';
@@ -1006,6 +1006,7 @@ function ensureRecoSession(stKey) {
     _recoCurrent = { breakfast: null, lunch: null, dinner: null };
     _recoShown = { breakfast: [], lunch: [], dinner: [] };
     _recoShownTypes = { breakfast: [], lunch: [], dinner: [] };
+    if (typeof resetAnalysisHistoryJS === 'function') resetAnalysisHistoryJS();   // 状态切换 → 当天 AI 分析历史失效，避免跨状态套用开头/焦点
   }
 }
 function comboSigJS(combo) { return combo.map(function (d) { return d.name; }).sort().join('|'); }
@@ -1181,21 +1182,21 @@ function generateMealNote(m, mt, priorItems, prefs, avoids) {
   // 最高优先：当前餐含忌口
   var av = avoids || [];
   var hit = av.filter(function (a) { return joined.indexOf(a) >= 0; });
-  if (hit.length) return '当前含你忌口「' + hit[0] + '」，建议去掉或替换后再吃';
-  // 独立主餐/完整套餐：不要再叠第二份主食
-  if (structure === 'main') return '这顿不用再叠加主食，鸡蛋或豆浆按需选一种即可';
-  if (structure === 'main_carb') return '主餐已承担主要菜品，配一份主食即可，不必再加荤菜';
+  if (hit.length) return '含忌口「' + hit[0] + '」，去掉或替换后再吃';
+  // 独立主餐/完整套餐：不要再叠第二份主食（极短单一行动）
+  if (structure === 'main') return '这一份已够，不用再加主食';
+  if (structure === 'main_carb') return '配一份主食即可，不必另加荤菜';
   // 与打分使用同一来源：当日约束（前序偏多/偏油 → 本顿轻）
   var cons = dayConstraintFor(mt, priorItems);
-  if (cons.size === 'light') return cons.reason;
+  if (cons.size === 'light') return '主食适量，前面已经吃得不少';
   // 状态一致性：控油减糖类状态下，若本顿含偏油菜，给出“可换清淡”提示（仅在无更优清淡选择时才会推到这一档）
   var stKey = (typeof curStatus !== 'undefined' && curStatus) ? curStatus : null;
   if (stKey === 'oil_sugar' || stKey === 'sugar' || stKey === 'fitness_cut' || stKey === 'recover' || stKey === 'overtime') {
     var hasHeavyOil = (m.combination || []).some(function (it) { return oilLevelJS(it.name) >= 2; });
-    if (hasHeavyOil) return '控油减糖优先清淡，这顿含偏油菜，可换清蒸/清炒/白灼类';
+    if (hasHeavyOil) return '优先换成清蒸/清炒/白灼类';
   }
   // 正常：搭配够了
-  return '这顿搭配已经够了，不需要继续加菜';
+  return '搭配已够，正常吃就好';
 }
 
 // 生成单餐（带当天上下文的平衡打分 + 状态感知候选池）
@@ -3572,104 +3573,287 @@ function stateFitSentenceJS(fit) {
   }
   return '当前是' + st + '状态，这顿整体做法不算重，基本符合' + r.aim + '的方向';
 }
-/* 本地规则分析：固定三步判断 ① 是否符合当前状态 ② 结构是否合理 ③ 最该提醒什么
-   只输出其中最重要的内容，不把三点全部说完。                                 */
-function ruleMealAnalysis(meal, status) {
-  var items = meal.items || [];
+// ===== AI 餐食分析：焦点驱动 + 多结构表达 + 当天历史去重 =====
+// 设计目标：不是“把规则换种说法”，而是“从当前规则与状态中挑出最值得用户知道的内容，自然说出”。
+var _analysisHistory = [];      // 当天已生成分析的餐次：[{mt, focus, exprType, opening}]
+var _analysisCallSeq = 0;        // 调用序号，用于同一顿重复分析时轮换表达结构
+function resetAnalysisHistoryJS() { _analysisHistory = []; }
+
+// 分析焦点候选（按用户定义，可扩展）
+var FOCUS_KEYS = ['meal_structure','portion','oil_level','sugar_level','protein','vegetable','carb_repeat','daily_balance','preference_match','state_match','cooking_method','variety'];
+
+function mealFactsJS(meal) {
+  var items = (meal.items || []).map(function (i) {
+    return {
+      name: i.name,
+      role: i.role || i.meal_role || '',
+      ms: i.ms || i.meal_structure || '',
+      oil: (i.oil != null ? i.oil : oilLevelJS(i.name)),
+      sugar: (i.sugar != null ? i.sugar : sugarLevelJS(i.name))
+    };
+  });
   var names = items.map(function (i) { return i.name; });
   var joined = names.join('');
-  // mealType 可能为英文键（breakfast/lunch/dinner）、emoji 前缀（🌅 早餐）或中文；统一归一化
-  var mtRaw = meal.mealType || '\u5348\u9910';
-  if (mtRaw === 'breakfast') mtRaw = '\u65e9\u9910';
-  else if (mtRaw === 'lunch') mtRaw = '\u5348\u9910';
-  else if (mtRaw === 'dinner') mtRaw = '\u665a\u9910';
-  var mt = mtRaw.replace(/[^\u4e00-\u9fa5]/g, '');   // 去掉 emoji / 多余字符
+  var mtRaw = meal.mealType || '';
+  var mtCn = /[一-龥]/.test(mtRaw) ? mtRaw.replace(/[^一-龥]/g,'') : ({breakfast:'早餐',lunch:'午餐',dinner:'晚餐'}[meal.meal_type] || '午餐');
+  var stKey = meal.current_state_key || (typeof statusKeyOf==='function'?statusKeyOf(meal.current_state||meal.status):'normal');
+  var stLabel = meal.current_state || meal.status || '正常';
   var structure = meal.structure || 'combo';
-  var prefs = meal.prefs || [];
-  var avoids = meal.avoidances || [];
-  var stKey = meal.current_state_key || 'normal';
-  var stLabel = meal.current_state || status || '\u6b63\u5e38';
+  var sf = meal.state_fit || null;
+  return {
+    items: items, names: names, joined: joined, mtCn: mtCn, mtEn: meal.meal_type || 'lunch',
+    stKey: stKey, stLabel: stLabel, structure: structure, sf: sf,
+    others: { breakfast: meal.breakfast||[], lunch: meal.lunch||[], dinner: meal.dinner||[] },
+    prefs: meal.prefs || meal.preferences || [], avoids: meal.avoidances || []
+  };
+}
 
-  var parts = [];
-  // ⓪ 忌口命中：最高优先级，永远排第一
-  if (avoids.length) {
-    var hit = avoids.filter(function (a) { return joined.indexOf(a) >= 0; });
-    if (hit.length) parts.push('注意：当前餐食含有你的忌口「' + hit[0] + '」，建议去掉或替换');
+function warnDishesJS(f) {
+  var out = [], seen = {};
+  ((f.sf && f.sf.warnings) || []).forEach(function (w) { var p = String(w).split('：'); var n = p[p.length - 1]; if (!seen[n]) { seen[n] = 1; out.push(n); } });
+  ((f.sf && f.sf.bad) || []).forEach(function (b) { if (!seen[b.name]) { seen[b.name] = 1; out.push(b.name); } });
+  return out;
+}
+function proteinDishesJS(f) { return f.names.filter(function (n) { return /鸡|鱼|牛肉|虾|蛋|豆腐|瘦肉|排骨|肉|豆干|豆制品|猪/.test(n); }); }
+function vegDishesJS(f) { return f.names.filter(function (n) { return /蔬菜|青菜|菜心|西兰花|生菜|时蔬|豆芽|娃娃菜|油麦菜|三丝|豆角|冬瓜|香菇|合菜|萝卜|豆腐/.test(n); }); }
+function stapleDishesJS(f) { return f.items.filter(function (i) { return ['combo_component','carb_main','complete_meal','with_carb','light_meal'].indexOf(i.ms) >= 0; }).map(function (i){return i.name;}); }
+
+// 选 1~2 个分析焦点
+function selectFocusJS(f) {
+  var cands = [];
+  var sf = f.sf || {};
+  var warns = sf.warnings || [];
+  var bad = sf.bad || [];
+  var good = sf.good || [];
+  var matched = sf.matched_rules || [];
+  var joined = f.joined;
+  // 忌口命中：最高优先（单列焦点）
+  if (f.avoids.length) {
+    var hit = f.avoids.filter(function (a) { return joined.indexOf(a) >= 0; });
+    if (hit.length) return ['preference_match'];
   }
-  // ① 这顿是否符合当前状态（非正常状态下必须有这一句）
-  //    优先读取推荐引擎算好的依据（score/matched_rules/warnings），AI 只解释，不自己猜
-  var engineFit = meal.state_fit || null;
-  var fit = evalStateFitJS(items, stKey, stLabel);
-  var fitSentence = '';
-  if (engineFit && engineFit.score != null && stKey !== 'normal') {
-    // 必须点名“具体哪道菜匹配 / 哪道菜不匹配”，保证同一顿饭在不同状态下 AI 说法明显不同，
-    // 而不是只把前缀“控油减糖”换成“健身增肌”、后半段照抄。
-    var sc = engineFit.score;
-    var matched = (engineFit.matched || []).slice(0, 3);
-    var warns = (engineFit.warnings || []).slice(0, 2);
-    var want = (fit.rule && fit.rule.want) || '更清淡';
-    var aim = (fit.rule && fit.rule.aim) || '目标';
-    if (sc >= 0.8 && matched.length) {
-      fitSentence = '当前是' + stLabel + '状态，这顿的' + matched.join('、') + '正好是' + aim + '需要的，搭配合适';
-    } else if (sc >= 0.6) {
-      if (matched.length && warns.length) {
-        fitSentence = '当前是' + stLabel + '状态，这顿的' + matched.join('、') + '比较契合，但' + warns.join('、') + '偏油偏重，和当前目标有点冲突，优先换掉更合适';
-      } else if (matched.length) {
-        fitSentence = '当前是' + stLabel + '状态，这顿的' + matched.join('、') + '比较符合方向，整体做法不重，可以照这样吃';
-      } else if (warns.length) {
-        fitSentence = '当前是' + stLabel + '状态，这顿的' + warns.join('、') + '偏油偏重，和当前目标匹配度一般，有' + want + '类选择的话优先换';
-      } else {
-        fitSentence = '当前是' + stLabel + '状态，这顿整体做法不重，基本符合' + aim + '的方向';
-      }
+  // 警告 → 对应焦点
+  if (warns.length || bad.length) {
+    var wtxt = warns.join(' ') + ' ' + bad.map(function (b) { return b.name + (b.why||''); }).join(' ');
+    if (/偏甜|糖/.test(wtxt)) cands.push({ key:'sugar_level', w:10 });
+    if (/偏油|偏重/.test(wtxt)) cands.push({ key:'oil_level', w:10 });
+    if (/辛辣|辣/.test(wtxt)) cands.push({ key:'cooking_method', w:9 });
+    if (/主食|精制/.test(wtxt)) cands.push({ key:'carb_repeat', w:9 });
+  }
+  // 结构：独立主餐（面条/牛肉面/小笼包）
+  if (f.structure === 'main') { cands.push({ key:'meal_structure', w:9 }); cands.push({ key:'portion', w:6 }); }
+  else if (f.structure === 'main_carb') { cands.push({ key:'meal_structure', w:7 }); cands.push({ key:'oil_level', w:7 }); }
+  // 高蛋白状态
+  if (f.stKey === 'fitness_gain' || f.stKey === 'fitness_cut') {
+    if (/鸡|鱼|牛肉|虾|蛋|豆腐|瘦肉|排骨|肉/.test(joined)) cands.push({ key:'protein', w:9 });
+  }
+  // 轻油/清淡状态
+  if (['oil_sugar','sugar','fitness_cut','study','overtime','recover'].indexOf(f.stKey) >= 0) {
+    if (good.length) cands.push({ key:'cooking_method', w:8 });
+    else if (matched.length) cands.push({ key:'cooking_method', w:6 });
+  }
+  // 全天平衡：晚餐（或午参考早）
+  var priorCount = (f.others.breakfast.length?1:0)+(f.others.lunch.length?1:0)+(f.others.dinner.length?1:0);
+  if (f.mtCn === '晚餐' && priorCount >= 1) cands.push({ key:'daily_balance', w:7 });
+  if (f.mtCn === '午餐' && f.others.breakfast.length) cands.push({ key:'daily_balance', w:4 });
+  // 早餐：主食是否够
+  if (f.mtCn === '早餐') { cands.push({ key:'portion', w:7 }); cands.push({ key:'meal_structure', w:5 }); }
+  // 蔬菜：控油/减脂/清淡类状态下，蔬菜本身就是关键匹配点，权重抬高，确保被点名
+  if (vegDishesJS(f).length) cands.push({ key:'vegetable', w: (['oil_sugar','sugar','fitness_cut','recover','overtime','study'].indexOf(f.stKey) >= 0 ? 8 : 5) });
+  // 多样性
+  if (f.items.length >= 3) cands.push({ key:'variety', w:4 });
+  // 兜底
+  cands.push({ key:'state_match', w:3 });
+  // 历史去重：降低最近用过的焦点
+  _analysisHistory.forEach(function (h) { cands.forEach(function (c) { if (c.key === h.focus) c.w -= 4; }); });
+  cands.sort(function (a, b) { return b.w - a.w; });
+  var picked = [];
+  cands.forEach(function (c) { if (picked.indexOf(c.key) < 0) picked.push(c.key); });
+  return picked.slice(0, 2);
+}
+
+// 选表达结构 A/B/C/D/E
+function selectExprTypeJS(f, focus) {
+  var types = [];
+  var sf = f.sf || {};
+  var hasWarn = ((sf.warnings && sf.warnings.length) || (sf.bad && sf.bad.length));
+  var goodLight = (sf.good && sf.good.length) && !hasWarn;
+  if (focus.indexOf('daily_balance') >= 0) types.push('C');
+  if (hasWarn) { types.push('A'); types.push('E'); }
+  if (f.structure === 'main' || f.structure === 'main_carb') types.push('D');
+  if (goodLight) { types.push('B'); types.push('E'); }
+  if (!types.length) { types.push('B'); types.push('E'); types.push('A'); }
+  var lastType = _analysisHistory.length ? _analysisHistory[_analysisHistory.length-1].exprType : '';
+  var choice = types.filter(function (t) { return t !== lastType; })[0] || types[0];
+  _analysisCallSeq++;
+  if (_analysisCallSeq % 3 === 2 && types.length > 1) {
+    var alt = types[(types.indexOf(choice)+1) % types.length];
+    if (alt !== lastType) choice = alt;
+  }
+  return choice;
+}
+
+// 片段库：每个焦点给出 eval / problem / conclusion / cond / daily
+function focusFragJS(focus, kind, f) {
+  var names = f.names, light = (f.sf && f.sf.good) || [];
+  var problems = warnDishesJS(f);
+  var prots = proteinDishesJS(f);
+  var vegs = vegDishesJS(f);
+  var staples = stapleDishesJS(f);
+  var first = names.slice(0,3).join('、');
+  var main = (staples[0] || names[0] || '这份');
+  var prior = (f.mtCn==='晚餐') ? f.others.breakfast.concat(f.others.lunch) : (f.mtCn==='午餐' ? f.others.breakfast : []);
+  var L = {
+    oil_level: {
+      eval: light.length ? (light.join('、')+'做法偏清淡，整顿油量不算高。') : '这顿的油量在食堂里算克制的一档。',
+      problem: problems.length ? ('真正要留意的是'+problems.join('、')+'的油，不是主食。') : '油量本身不算重。',
+      conclusion: '把油量控制住，这顿和减脂目标就不冲突。',
+      cond: '运动量一般的话这顿油量能接受；动得多吃点也没事。',
+      alt: '这顿把油控制在能接受的范围，选清汤、清蒸或少油的做法更稳。',
+      daily: '结合前面几顿，这顿保持少油就挺好。'
+    },
+    cooking_method: {
+      eval: light.length ? (light.join('、')+'用了清蒸、白灼这类轻做法，和当前方向合拍。') : '烹调方式整体偏轻，没有重油重辣。',
+      problem: problems.length ? ('其中'+problems.join('、')+'的做法偏重，是这顿里最该注意的。') : '做法上没什么需要挑的。',
+      conclusion: '保持这种轻烹调，比纠结某一样食材更有意义。',
+      cond: '想更贴合，把做法重的那道换成清蒸或白灼就行。',
+      alt: '想更贴方向，把做法重那道换成清蒸、白灼或炖煮会更稳。',
+      daily: '全天看下来，轻做法的菜多一点更稳。'
+    },
+    protein: {
+      eval: prots.length ? (prots.slice(0,2).join('、')+'提供了明确的蛋白质，这顿正好用得上。') : '蛋白质来源稍弱，下一顿补点蛋奶或瘦肉更好。',
+      problem: problems.length ? (problems.join('、')+'脂肪偏高，别因为它有肉就放松。') : '蛋白这块没问题。',
+      conclusion: '蛋白够了，主食按正常量就行，不用额外加肉。',
+      cond: '运动量大的日子这份蛋白刚好；久坐也够用，不必再叠。',
+      daily: '前面若缺蛋白，这顿把它补上就齐了。'
+    },
+    meal_structure: {
+      eval: main+'本身已经把主食和主要菜放在一份里，不用再配第二份主食。',
+      problem: '',
+      conclusion: '把它当单独一餐看待就行，别再往里叠第二份主食或重口配菜。',
+      cond: '减脂期重点不是减掉这份里的主食，而是别再叠加小吃和高油配菜。',
+      daily: '全天算下来，这份作为一餐已经成立。'
+    },
+    portion: {
+      eval: '主食这一份的量已经能承担这顿的角色，不用再添。',
+      problem: '',
+      conclusion: '保持现在的份量，比多吃一口或少一口更关键。',
+      cond: '活动量不小的话这份主食正常吃没问题；基本坐着也别再加。',
+      daily: '前面吃得不少，这顿主食保持现有量就够。'
+    },
+    carb_repeat: {
+      eval: '这顿里主食出现了不止一份（'+staples.join('、')+'），碳水偏重复。',
+      problem: '主食偏重复，是这顿结构上最该收一下的地方。',
+      conclusion: '米饭选小份，或者只留一份主食就好。',
+      cond: '想吃扎实点留一份主食；想控量主食减半更稳。',
+      daily: '前面若已吃过主食，这顿就别再叠了。'
+    },
+    daily_balance: {
+      eval: prior.length ? ('前两顿已经吃了'+prior.slice(0,4).join('、')+'，现在这份'+main+'不用再加量。') : '结合今天前面几顿，这顿保持轻一点更舒服。',
+      problem: '',
+      conclusion: '让这一顿相对轻一些，全天加总更平衡。',
+      cond: '前面两顿都偏多就按现在量收住；偏少可以正常吃。',
+      daily: '把今晚这顿收一收，全天总量更稳。'
+    },
+    vegetable: {
+      eval: vegs.length ? (vegs.join('、')+'补上了蔬菜，纤维够，整顿不那么空。') : '蔬菜稍微少点，下一顿补些青菜更好。',
+      problem: '',
+      conclusion: '有菜有肉有主食，结构就稳了。',
+      cond: '蔬菜够了，剩下只要别让油超就行。',
+      daily: '前面少菜的话，这顿把蔬菜补齐。'
+    },
+    variety: {
+      eval: '一份里同时有'+first+'，种类算齐，不单调。',
+      problem: '',
+      conclusion: '搭配有层次，比单一主食更扛饿也更稳。',
+      cond: '这样吃比只吃一样更稳。',
+      daily: '全天换着花样吃，这顿也算其中一种。'
+    },
+    state_match: {
+      eval: light.length ? (light.join('、')+'比较符合当前方向，可以照这样吃。') : (prots.length ? (prots[0]+'这类选择对应当前需要。') : '这顿整体在可接受范围内，正常吃。'),
+      problem: problems.length ? (problems.join('、')+'和当前目标有点拧，优先换掉更稳。') : '和当前状态基本合。',
+      conclusion: '维持现在的搭配，基本贴合。',
+      cond: '按现在这样吃是合方向的；想更准就微调那道重口的。',
+      daily: '全天看，这顿和当下方向是一致的。'
+    },
+    preference_match: { eval:'', problem:'', conclusion:'', cond:'', daily:'' }
+  };
+  var d = L[focus] || L.state_match;
+  return d[kind] || '';
+}
+
+var CLICHE_LIST = ['营养均衡','搭配合理','蛋白质丰富','饱腹感强','整体不重','正常食量即可','适合当前状态','不需要继续加菜','作为晚餐','作为早餐','作为午餐','当前是','卡路里','热量适中','比较合理','比较完整'];
+function hasClicheJS(t) { for (var i=0;i<CLICHE_LIST.length;i++){ if (t.indexOf(CLICHE_LIST[i])>=0) return CLICHE_LIST[i]; } return null; }
+
+function generateAnalysisJS(f, focus, exprType) {
+  var main = focus[0], sub = focus[1] || '';
+  // 忌口最高优先
+  if (f.avoids.length) {
+    var hit = f.avoids.filter(function (a) { return f.joined.indexOf(a) >= 0; });
+    if (hit.length) return '注意：这顿里含你忌口的「'+hit[0]+'」，建议去掉或换掉再吃。';
+  }
+  var hf = focusFragJS(main, 'eval', f);
+  var hp = focusFragJS(main, 'problem', f);
+  var hc = focusFragJS(main, 'conclusion', f);
+  var hd = focusFragJS(main, 'daily', f);
+  var hcond = focusFragJS(main, 'cond', f);
+  var halt = focusFragJS(main, 'alt', f);  // 有问题时的“替代方向”片段
+  // 有问题（警告）时，主/次焦点都优先用“问题”片段，避免说出“油量克制”这种与事实相反的话
+  var problems = warnDishesJS(f);
+  var hasProblem = problems.length > 0;
+  var lead = (hasProblem && hp) ? hp : hf;
+  var subEval = '';
+  if (sub) {
+    subEval = hasProblem ? focusFragJS(sub, 'problem', f) : '';
+    if (!subEval) subEval = focusFragJS(sub, 'eval', f);
+  }
+  function joinFrag(a, b) {
+    if (!b) return a || '';
+    return (a || '').replace(/[。；]+$/, '') + '，' + b;
+  }
+  var text = '';
+  if (exprType === 'A') {
+    text = joinFrag(lead || hf, subEval);
+  } else if (exprType === 'B') {
+    text = joinFrag(lead || hf, subEval);
+  } else if (exprType === 'C') {
+    text = joinFrag(hd, lead || hf);
+  } else if (exprType === 'D') {
+    text = joinFrag(hc, subEval);
+  } else { // E 条件式
+    if (hasProblem) {
+      text = joinFrag(hp || hcond, subEval);
     } else {
-      if (warns.length) {
-        fitSentence = '当前是' + stLabel + '状态，这顿的' + warns.join('、') + '偏油偏重，和当前目标冲突明显；食堂若有' + want + '类选择，建议换成那些';
-      } else if (sc >= 0.5) {
-        // 中性（score≈0.5，无明确告警）：如实说“中规中矩”，不夸大成“偏油偏重”
-        fitSentence = '当前是' + stLabel + '状态，这顿整体做法中规中矩，正常吃即可，想更贴合可以优先选' + want + '类';
-      } else {
-        fitSentence = '当前是' + stLabel + '状态，这顿整体偏油偏重，和当前目标冲突，建议换成' + want + '类';
-      }
-    }
-  } else {
-    fitSentence = stateFitSentenceJS(fit);
-  }
-  if (fitSentence) parts.push(fitSentence);
-
-  // ② 结构是否合理
-  var carbNames = fit.carbNames || [];
-  var starchNames = fit.starchNames || carbNames;
-  var watchCarb = !!(fit.rule && fit.rule.watchCarb);
-  var repeatCarb = watchCarb ? (starchNames.length >= 2) : (carbNames.length >= 2);
-  if (structure === 'main') {
-    parts.push((names[0] || '这份餐食') + '本身已是一份完整的简餐，不需要再搭配包子、米饭等第二份主食');
-  } else if (structure === 'main_carb') {
-    parts.push((names[0] || '这份锅物') + '已经承担主要菜品角色，配一份主食即可，不需要再额外加荤菜');
-  } else if (repeatCarb) {
-    var carbTip = watchCarb
-      ? ('这顿的' + starchNames.slice(0, 2).join('和') + '都提供较多淀粉，注意避免主食重复过量，按正常食量选择即可')
-      : ('这顿里出现了多份主食（' + carbNames.join('、') + '），碳水偏重复，米饭选小份更合适');
-    parts.push(carbTip);
-  } else if (!fitSentence) {
-    // 只有在「没有状态可说」时，才退回结构性描述，避免通用模板占位
-    parts.push('这顿由' + names.slice(0, 3).join('、') + '组成，结构简单完整，没有明显重复主食');
-  }
-  // ③ 当前最值得提醒的一点（仅在前面话太少时补充）
-  if (parts.length < 2) {
-    if (prefs.length) {
-      var ph = prefs.filter(function (p) { return matchPrefToken(p, joined); });
-      if (ph.length) parts.push('也符合你偏好的「' + ph[0] + '」');
-    }
-    if (parts.length < 2) {
-      if (mt === '早餐') parts.push('作为早餐能量足够，不用再叠第二份主食');
-      else if (mt === '午餐') parts.push('能支撑下午的活动，保持正常饭量就好');
-      else parts.push('作为晚餐不需要继续加菜，正常食量即可');
+      text = hcond + (hf ? (' ' + hf) : '') + (subEval ? (' ' + subEval) : '');
     }
   }
-  var text = parts.filter(function (p, idx) { return parts.indexOf(p) === idx; }).slice(0, 2).join('；');
-  if (text.length > 95) text = text.slice(0, 93) + '…';
+  // 有问题时补一句替代方向（清蒸/白灼/少油等），既是“解决问题”也是自然收尾
+  if (hasProblem && halt && text.indexOf(halt) < 0) {
+    text = text.replace(/[。；]+$/, '') + '，' + halt;
+  }
+  // 安全网：去掉偶发的套话词
+  var c = hasClicheJS(text);
+  if (c) text = text.split(c).join('');
+  if (!text) text = hf || hc || '这顿按推荐搭配吃就好。';
   return text;
 }
+
+function analyzeMealFocusJS(meal, status) {
+  var f = mealFactsJS(meal);
+  var focus = selectFocusJS(f);
+  var exprType = selectExprTypeJS(f, focus);
+  var text = generateAnalysisJS(f, focus, exprType);
+  var opening = text.slice(0, 8);
+  _analysisHistory.push({ mt: f.mtCn, focus: focus[0], exprType: exprType, opening: opening });
+  if (_analysisHistory.length > 6) _analysisHistory = _analysisHistory.slice(-6);
+  return { focus: focus, exprType: exprType, text: text, opening: opening };
+}
+
+function ruleMealAnalysis(meal, status) {
+  return analyzeMealFocusJS(meal, status).text;
+}
+
+
 function renderNearby() {
   var l = document.getElementById('nearbyList'); if (!l) return;
   l.innerHTML = '';
