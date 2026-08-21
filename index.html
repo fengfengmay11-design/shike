@@ -982,9 +982,9 @@ var SCHOOLS_FULL = [{"n": "\u897f\u5b89\u4ea4\u901a\u5927\u5b66", "c": ["\u5174\
 // ── 全局状态 ──
 var curStatus = 'normal';
 // 构建元数据：部署后用户可在控制台 / 页面校验“看到的是不是最新版本”
-var BUILD_VERSION = '2026.08.11-preset-fix';
-var BUILD_TIME = '2026-08-11T14:40:00+08:00';
-try { if (typeof console !== 'undefined') console.log('[每日食堂] build', BUILD_VERSION, BUILD_TIME); } catch (e) {}
+var BUILD_VERSION = '2026.08.21-state-control';
+var BUILD_TIME = '2026-08-21T14:37:00+08:00';
+try { if (typeof console !== 'undefined') console.log('[每日时刻] build', BUILD_VERSION, BUILD_TIME); } catch (e) {}
 var userIdentity = '';
 var userOrg = '';
 var userCampus = '';
@@ -1019,42 +1019,84 @@ function comboTypeSigJS(combo) {
   if (ms.indexOf('combo_component') >= 0 || ms.indexOf('combo_base') >= 0) return 'combo';
   return 'other';
 }
-// P0-5 换一个：优先未展示的新方案；同餐型/相似组合降权（recent_similarity_penalty）；
-// 合法候选仅剩 2~3 套时不再假装刷新，直接提示候选不足。
+// 取组合的主食基底（用于“换一个”时的基底多样性，避免一直推米饭套餐）
+function comboBaseJS(combo) {
+  var names = (combo || []).map(function (d) { return d.name; });
+  var m = names.join(' ').match(/小米粥|白粥|玉米|全麦面包|馒头|米饭|面条|米线|包子|馄饨|粥|煎饼|油条|面包/);
+  return m ? m[0] : (names[0] || '');
+}
+// 最近 2 次已展示 + 当前项 的基底集合（用于“同主食基底重复则降权轮换”）
+function recoRecentBases(mt, cur) {
+  var rb = {};
+  (_recoShown[mt] || []).slice(-2).forEach(function (s) {
+    var b = comboBaseJS(s.split('|').map(function (n) { return { name: n }; }));
+    if (b) rb[b] = true;
+  });
+  if (cur) {
+    var cb = comboBaseJS(cur.split('|').map(function (n) { return { name: n }; }));
+    if (cb) rb[cb] = true;
+  }
+  return rb;
+}
+// 有效 final：在 __final 基础上，对“与最近已展示基底重复”的组合降一档（−60），
+// 使分桶主序也能体现“主食基底多样性”，避免同一主食（如全是米饭）卡死 Top。
+function comboEffFinal(c, mt, cur) {
+  var f = (c.__final != null ? c.__final : 0);
+  var base = comboBaseJS(c);
+  var rb = recoRecentBases(mt, cur);
+  if (base && rb[base]) f -= 60;
+  return f;
+}
+// P0-5 换一个：质量分档 + 未展示优先 + 餐型/相似度微调。
+// 设计要点（对应“随机性只能决定同样合适的选哪个，不能把明显不合适/已展示的顶回第一”）：
+//   1) 按 final 分档（每 60 分一档，≈每个 state_fit 小档）：同档视为“质量相近”；
+//   2) 从最高档开始，只在「未展示过」的候选里选（已展示的整档跳过，不再用小数惩罚去竞争）；
+//   3) 同档内用 rotateWithinBucket 做餐型轮换/相似度微调，选最不重复的一个；
+//   4) 只有所有候选都展示过，才在“非最近4次”的已展示里轮换（候选不足→告知用户）。
+//   这样高 fit 组合（如牛肉面 fit0.9）会被推一次，然后自动下探到下一档未展示候选，
+//   既保证“状态高适配优先”，又保证“换一个”真正轮换、不反复同一高分组。
 function pickNextComboJS(pool, mt, priorItems) {
   if (!pool.length) return { combo: null, exhausted: true, reason: '无候选' };
   var cur = _recoCurrent[mt];
-  var recent = (_recoShown[mt] || []).slice(-4);
-  // 已展示签名集合（本轮会话）
   var shownAll = _recoShown[mt] || [];
-  // 未展示过的候选优先（按传入分数序），并叠加「餐型轮换」惩罚
-  var best = null, bestScore = -Infinity;
-  for (var i = 0; i < pool.length; i++) {
-    var sig = comboSigJS(pool[i]);
-    // 基准分 = 组合的综合质量分（final）；惩罚从基准上扣减。
-    // 这样「换一个」既做去重/餐型轮换，又始终以质量为优先——
-    // 不会让“结构合法但点餐不自然”的低分组合（如 包子+清蒸鱼）在轮换中反超高质量组合。
-    var sc = (pool[i].__final != null ? pool[i].__final : 0);
-    if (sig === cur) continue;                       // 跳过当前方案
-    if (recent.indexOf(sig) >= 0) sc -= 60;          // 最近 4 次内出现 → 强惩罚
-    else if (shownAll.indexOf(sig) >= 0) sc -= 30;   // 本会话已展示但更早 → 中惩罚
-    // 餐型轮换：本餐型最近 2 次已出现 → 降权
-    var t = comboTypeSigJS(pool[i]);
-    var recentTypes = (recent || []).length ? recent.slice(-2).map(function () { return t; }) : [];
-    var recentTypeCount = (_recoShownTypes[mt] || []).slice(-2).filter(function (x) { return x === t; }).length;
-    if (recentTypeCount >= 1) sc -= 25;
-    if (recentTypeCount >= 2) sc -= 40;
-    // 相似度惩罚：与当前/最近方案有 ≥2 道相同菜 → 降权
-    var curNames = cur ? cur.split('|') : [];
-    var overlap = curNames.filter(function (n) { return sig.indexOf(n) >= 0; }).length;
-    if (overlap >= 2) sc -= 35;
-    if (sc > bestScore) { bestScore = sc; best = pool[i]; }
+  var recent = shownAll.slice(-4);
+  var sigOf = function (c) { return comboSigJS(c); };
+  // 按 有效final 分档（已含基底重复降权，使同主食不会卡死最高档）
+  var buckets = {};
+  pool.forEach(function (c) {
+    var f = comboEffFinal(c, mt, cur);
+    var b = Math.floor(f / 60);
+    (buckets[b] = buckets[b] || []).push(c);
+  });
+  var topB = -Infinity;
+  Object.keys(buckets).forEach(function (k) { var n = Number(k); if (n > topB) topB = n; });
+  for (var b = topB; b >= 0; b--) {
+    if (!buckets[b]) continue;
+    var fresh = buckets[b].filter(function (c) { var s = sigOf(c); return s !== cur && recent.indexOf(s) < 0 && shownAll.indexOf(s) < 0; });
+    if (!fresh.length) continue;
+    return { combo: rotateWithinBucket(fresh, mt, cur) };
   }
-  if (best) return { combo: best };
-  // 全部都被惩罚过：在非当前候选里随机挑一个（仅剩 1 个合法候选时）
-  var cand2 = pool.filter(function (c) { return comboSigJS(c) !== cur; });
-  if (!cand2.length) return { combo: null, exhausted: true, reason: '当前食堂符合你要求的选择比较少' };
-  return { combo: cand2[Math.floor(Math.random() * cand2.length)], reshuffled: true };
+  // 所有候选都已展示过：在非最近 4 次的已展示候选里轮换（候选不足告知用户）
+  var older = pool.filter(function (c) { return sigOf(c) !== cur && recent.indexOf(sigOf(c)) < 0; });
+  if (!older.length) return { combo: null, exhausted: true, reason: '当前食堂符合你要求的选择比较少，可查看其他食堂' };
+  return { combo: rotateWithinBucket(older, mt, cur), reshuffled: true };
+}
+// 质量相近的候选集合内：按「餐型轮换 + 相似度」做微调，选最不重复、餐型最新的一个。
+// 基底重复降权已在 comboEffFinal（分桶层）处理，这里不再重复扣减。
+function rotateWithinBucket(list, mt, cur) {
+  var recentTypes = (_recoShownTypes[mt] || []).slice(-2);
+  var best = null, bestScore = -Infinity;
+  list.forEach(function (c) {
+    var sc = comboEffFinal(c, mt, cur); // 已含基底重复降权
+    var t = comboTypeSigJS(c);
+    var rt = recentTypes.filter(function (x) { return x === t; }).length;
+    if (rt >= 2) sc -= 40; else if (rt >= 1) sc -= 20;
+    var curNames = cur ? cur.split('|') : [];
+    var overlap = curNames.filter(function (n) { return comboSigJS(c).indexOf(n) >= 0; }).length;
+    if (overlap >= 2) sc -= 30;
+    if (sc > bestScore) { bestScore = sc; best = c; }
+  });
+  return best;
 }
 
 // ════════════════════ 当日动态平衡：今日饮食状态 ════════════════════
@@ -1174,8 +1216,12 @@ function dayConstraintFor(mt, priorItems) {
   return { size: 'normal', reason: '' };
 }
 // 💡 当前建议：只给“现在最该做的一件事”一句行动建议（不解释 why，why 交给 🤖）
+// 关键：建议必须来自 state_fit（evalStateFitJS 同一来源），状态不匹配时如实说“匹配度一般”，
+//       绝不无脑“搭配已够，正常吃就好”替错误推荐圆场。
 function generateMealNote(m, mt, priorItems, prefs, avoids) {
-  var items = m.combination || [];
+  var items = (m.items || m.combination || []).map(function (i) {
+    return { name: i.name, ms: i.ms || i.meal_structure, role: i.role || i.meal_role };
+  });
   var names = items.map(function (i) { return i.name; });
   var joined = names.join('');
   var structure = m.hasStandalone ? (m.allowExtraCarb ? 'main_carb' : 'main') : 'combo';
@@ -1183,19 +1229,28 @@ function generateMealNote(m, mt, priorItems, prefs, avoids) {
   var av = avoids || [];
   var hit = av.filter(function (a) { return joined.indexOf(a) >= 0; });
   if (hit.length) return '含忌口「' + hit[0] + '」，去掉或替换后再吃';
-  // 独立主餐/完整套餐：不要再叠第二份主食（极短单一行动）
+  // 独立主餐/完整套餐：不用再叠第二份主食（极短单一行动）
   if (structure === 'main') return '这一份已够，不用再加主食';
   if (structure === 'main_carb') return '配一份主食即可，不必另加荤菜';
-  // 与打分使用同一来源：当日约束（前序偏多/偏油 → 本顿轻）
+  // 状态匹配：建议直接读 state_fit（与推荐排序同一来源）
+  var stKey = (typeof curStatus !== 'undefined' && curStatus) ? curStatus : null;
+  if (stKey) {
+    var fit = evalStateFitJS(items, stKey, (typeof STATUS !== 'undefined' && STATUS[stKey]) ? STATUS[stKey].label : stKey);
+    if (fit.level === 'poor') {
+      var pbad = (fit.bad && fit.bad[0] && fit.bad[0].name) || (fit.spicy && fit.spicy[0]) || '';
+      return pbad ? ('与' + fit.label + '匹配度一般，' + pbad + '建议偏小份，别叠油炸甜饮')
+                  : ('与' + fit.label + '匹配度一般，建议正常或偏小份，避免叠加油炸甜饮');
+    }
+    if (fit.level === 'fair') {
+      if (fit.bad && fit.bad.length) return '含' + fit.bad[0].name + '，' + fit.label + '下建议偏小份';
+      if (fit.spicy && fit.spicy.length) return fit.spicy.join('、') + '偏刺激，' + fit.label + '下少吃点或换清淡';
+      return '和' + fit.label + '匹配度一般，优先清淡做法';
+    }
+    if (fit.level === 'good') return '和' + fit.label + '状态比较匹配，正常吃即可';
+  }
+  // 当日约束（前序偏多/偏油 → 本顿轻）
   var cons = dayConstraintFor(mt, priorItems);
   if (cons.size === 'light') return '主食适量，前面已经吃得不少';
-  // 状态一致性：控油减糖类状态下，若本顿含偏油菜，给出“可换清淡”提示（仅在无更优清淡选择时才会推到这一档）
-  var stKey = (typeof curStatus !== 'undefined' && curStatus) ? curStatus : null;
-  if (stKey === 'oil_sugar' || stKey === 'sugar' || stKey === 'fitness_cut' || stKey === 'recover' || stKey === 'overtime') {
-    var hasHeavyOil = (m.combination || []).some(function (it) { return oilLevelJS(it.name) >= 2; });
-    if (hasHeavyOil) return '优先换成清蒸/清炒/白灼类';
-  }
-  // 正常：搭配够了
   return '搭配已够，正常吃就好';
 }
 
@@ -1217,20 +1272,30 @@ function genOneMeal(mt, stLabel, avoids, priorItems) {
   };
   if (!valid.length) return empty;
   var scored = valid.map(function (c) {
-    return { combo: c, final: comboScoreJS(c, mt, stLabel, priorItems), fit: c.__stateFit || stateFitScoreJS(c, stKey) };
+    var f = c.__stateFit || stateFitScoreJS(c, stKey);
+    return { combo: c, final: comboScoreJS(c, mt, stLabel, priorItems), fit: f, fitScore: (f && f.score != null) ? f.score : 0.5 };
   });
-  scored.sort(function (a, b) { return (b.final - a.final) || (Math.random() - 0.5); });
+  // 状态分层（minimum_state_fit）：状态作为推荐前置条件，只有达到适配阈值的候选才进主推层。
+  //   主推层(>=0.65)：作为当前状态主要推荐；
+  //   降级层(0.4~0.65)：仅在主推层不足(<3个)时补充，整体靠后；
+  //   淘汰层(<0.4)：原则上不进入推荐（菜单实在无匹配项时才退化，避免空推荐）。
+  var MIN_MAIN = 0.65, MIN_FALLBACK = 0.4;
+  var mainPool = scored.filter(function (s) { return s.fitScore >= MIN_MAIN; });
+  var usePool = (mainPool.length >= 3) ? mainPool : scored.filter(function (s) { return s.fitScore >= MIN_FALLBACK; });
+  var usedFallbackOnly = mainPool.length < 3;  // 仅降级层可用 → 标记“匹配度一般”
+  if (!usePool.length) usePool = scored;        // 退化：菜单无任何匹配项时，用全部候选并告知用户
+  usePool.sort(function (a, b) { return (b.final - a.final) || (Math.random() - 0.5); });
   // P0-4 开发验收：打印推荐过程（菜名/state_fit_score/final_score/排名）
   // 默认关闭，验收时 window.__RECO_DEBUG = true 打开（避免生产刷屏）
   if (typeof window !== 'undefined' && window.__RECO_DEBUG === true) {
     try {
-      var lines = scored.slice(0, 10).map(function (x, i) {
+      var lines = usePool.slice(0, 10).map(function (x, i) {
         return '  #' + (i + 1) + ' [' + x.final + '] state_fit=' + (x.fit ? x.fit.score : '-') + ' realism=' + (x.combo.__realism ? x.combo.__realism.score : '-') + ' ' + x.combo.map(function (d) { return d.name; }).join('+');
       }).join('\n');
-      console.debug('[推荐链路] 状态=' + stLabel + ' 餐次=' + mt + ' 原始菜品=' + dishes.length + ' 合法餐型候选=' + valid.length + '\n' + lines);
+      console.debug('[推荐链路] 状态=' + stLabel + ' 餐次=' + mt + ' 原始菜品=' + dishes.length + ' 合法餐型候选=' + valid.length + ' 主推层=' + mainPool.length + (usedFallbackOnly ? ' (仅降级层)' : '') + '\n' + lines);
     } catch (e) {}
   }
-  var pick = pickNextComboJS(scored.map(function (x) { return x.combo; }), mt, priorItems);
+  var pick = pickNextComboJS(usePool.map(function (x) { return x.combo; }), mt, priorItems);
   if (!pick.combo) {
     empty.reason = pick.reason || '当前食堂符合你要求的选择比较少，暂时没有新的推荐。可查看其他食堂，或放宽偏好/忌口重新推荐。';
     return empty;
@@ -1240,6 +1305,7 @@ function genOneMeal(mt, stLabel, avoids, priorItems) {
   _recoShown[mt] = (_recoShown[mt] || []).concat([sig]).slice(-8);
   _recoShownTypes[mt] = (_recoShownTypes[mt] || []).concat([comboTypeSigJS(pick.combo)]).slice(-4);
   var m = mapLocalCombo(mt, pick.combo, stLabel);
+  m.insufficientMatch = usedFallbackOnly && !pick.reshuffled;  // 当前食堂与状态匹配的选择较少，仅能推荐次级候选
   if (pick.reshuffled) m.note = '当前食堂符合你要求的选择较少，已重新轮换候选';
   // 早餐单主餐：根据真实早餐菜单给出可加的蛋白/饮品提示（鸡蛋/豆浆等），不虚构
   if (mt === 'breakfast' && pick.combo.length === 1) {
@@ -2391,7 +2457,10 @@ function pairingModeJS(name) {
 function _hasAnyJS(name, pats) { for (var i = 0; i < pats.length; i++) { if (name.indexOf(pats[i]) >= 0) return true; } return false; }
 // 油/糖等级（0=低 1=中 2=中高 3=高）：供「控油减糖」类状态做真实升降权，而非只改文案
 function oilLevelJS(name) {
-  // 先判清淡做法：清蒸/清炖/白灼/清炒/凉拌/煮/炖/蒸/汆等视为低油（用户点名的控油减糖优先项）
+  // 优先采用菜谱实体中人工标注的油等级（权威），名称关键字推断仅作未知菜兜底
+  var e = DISH_ENTITY_JS[name];
+  if (e && typeof e.oil_level === 'number') return e.oil_level;
+  // 兜底：名称关键字推断
   if (/清蒸|清炖|白灼|清炒|凉拌|水煮菜|白灼菜|蒜蓉蒸|蒸蛋|上汤|煮|炖|蒸|汆|盐水|烫/.test(name)) return 0;
   if (/葱油|油泼|油炸|炸|酥|锅包|干锅|油焖|干煸|拔丝|糖醋|地三鲜|红烧肉|回锅肉|回锅|麻婆|酸菜鱼|水煮鱼|香辣|麻辣香锅|炸鸡|锅巴|油条|薯条|酥肉/.test(name)) return 3;
   if (/红烧|咖喱|卤|酱爆|煎|干烧|水煮|麻辣|辣|烧烤|烤鸭|烤鸡|烤肉|肥牛|梅菜扣肉|鱼香|宫保|糖醋里脊/.test(name)) return 2;
@@ -2399,6 +2468,8 @@ function oilLevelJS(name) {
   return 0;
 }
 function sugarLevelJS(name) {
+  var e = DISH_ENTITY_JS[name];
+  if (e && typeof e.sugar_level === 'number') return e.sugar_level;
   if (/糖醋|拔丝|蜜|甜|糖|蜂蜜|荔枝|蜜汁|焦糖/.test(name)) return 3;
   if (/红烧|咖喱|叉烧|糖色|梅菜|卤|酱/.test(name)) return 2;
   return 0;
@@ -2454,10 +2525,12 @@ var DISH_ENTITY_JS = {
   '馒头':      { meal_role: '主食', meal_structure: 'combo_base', food_category: '谷薯', oil_level: 0, sugar_level: 0, cooking_method: '蒸', taste_tags: ['清淡'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'combo_base' },
   '面条':      { meal_role: '主食', meal_structure: 'combo_base', food_category: '面食', oil_level: 1, sugar_level: 0, cooking_method: '煮', taste_tags: ['清淡'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'combo_base' },
   '挂面':      { meal_role: '主食', meal_structure: 'combo_base', food_category: '面食', oil_level: 1, sugar_level: 0, cooking_method: '煮', taste_tags: ['清淡'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'combo_base' },
+  '清汤面':    { meal_role: '主餐', meal_structure: 'carb_main', food_category: '面食', oil_level: 0, sugar_level: 0, cooking_method: '煮', taste_tags: ['清淡', '清汤'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'standalone' },
   '小米粥':    { meal_role: '主食', meal_structure: 'combo_base', food_category: '谷薯', oil_level: 0, sugar_level: 0, cooking_method: '煮', taste_tags: ['清淡'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'combo_base' },
   '白粥':      { meal_role: '主食', meal_structure: 'combo_base', food_category: '谷薯', oil_level: 0, sugar_level: 0, cooking_method: '煮', taste_tags: ['清淡'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'combo_base' },
   '八宝粥':    { meal_role: '主食', meal_structure: 'combo_base', food_category: '谷薯', oil_level: 0, sugar_level: 1, cooking_method: '煮', taste_tags: ['甜'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'combo_base' },
   '稀饭':      { meal_role: '主食', meal_structure: 'combo_base', food_category: '谷薯', oil_level: 0, sugar_level: 0, cooking_method: '煮', taste_tags: ['清淡'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'combo_base' },
+  '粥':        { meal_role: '主食', meal_structure: 'combo_base', food_category: '谷薯', oil_level: 0, sugar_level: 0, cooking_method: '煮', taste_tags: ['清淡'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'combo_base' },
   '蒸玉米':    { meal_role: '主食', meal_structure: 'combo_base', food_category: '谷薯', oil_level: 0, sugar_level: 1, cooking_method: '蒸', taste_tags: ['清淡'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'combo_base' },
   '玉米':      { meal_role: '主食', meal_structure: 'combo_base', food_category: '谷薯', oil_level: 0, sugar_level: 1, cooking_method: '蒸', taste_tags: ['清淡'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'combo_base' },
   '红薯':      { meal_role: '主食', meal_structure: 'combo_base', food_category: '谷薯', oil_level: 0, sugar_level: 2, cooking_method: '蒸', taste_tags: ['甜'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'combo_base' },
@@ -2494,6 +2567,7 @@ var DISH_ENTITY_JS = {
   '饺子':      { meal_role: '主餐', meal_structure: 'carb_main', food_category: '面食', oil_level: 1, sugar_level: 0, cooking_method: '煮', taste_tags: ['清淡'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'standalone' },
   '煎饺':      { meal_role: '主餐', meal_structure: 'carb_main', food_category: '面食', oil_level: 2, sugar_level: 0, cooking_method: '煎', taste_tags: ['香'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'standalone' },
   '蒸饺':      { meal_role: '主餐', meal_structure: 'carb_main', food_category: '面食', oil_level: 1, sugar_level: 0, cooking_method: '蒸', taste_tags: ['清淡'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'standalone' },
+  '馄饨':      { meal_role: '主餐', meal_structure: 'carb_main', food_category: '面食', oil_level: 0, sugar_level: 0, cooking_method: '煮', taste_tags: ['清淡', '汤'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'standalone' },
   '盖浇饭':    { meal_role: '主餐', meal_structure: 'complete_meal', food_category: '米饭套餐', oil_level: 2, sugar_level: 0, cooking_method: '炒', taste_tags: ['香'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'standalone' },
   '盖饭':      { meal_role: '主餐', meal_structure: 'complete_meal', food_category: '米饭套餐', oil_level: 2, sugar_level: 0, cooking_method: '炒', taste_tags: ['香'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'standalone' },
   '煲仔饭':    { meal_role: '主餐', meal_structure: 'complete_meal', food_category: '米饭套餐', oil_level: 2, sugar_level: 0, cooking_method: '煲', taste_tags: ['香'], can_be_staple: true, has_main_carb: true, allow_extra_carb: false, pairing_mode: 'standalone' },
@@ -2516,7 +2590,7 @@ var DISH_ENTITY_JS = {
   '紫菜汤':    { meal_role: '汤饮', meal_structure: 'side', food_category: '汤饮', oil_level: 0, sugar_level: 0, cooking_method: '煮', taste_tags: ['清淡'], can_be_staple: false, has_main_carb: false, allow_extra_carb: false, pairing_mode: 'combo_base' },
   '菜汤':      { meal_role: '汤饮', meal_structure: 'side', food_category: '汤饮', oil_level: 0, sugar_level: 0, cooking_method: '煮', taste_tags: ['清淡'], can_be_staple: false, has_main_carb: false, allow_extra_carb: false, pairing_mode: 'combo_base' },
   // ── 蛋白质 ──
-  '鸡蛋':      { meal_role: '蛋白质', meal_structure: 'side', food_category: '蛋类', oil_level: 1, sugar_level: 0, cooking_method: '煮', taste_tags: ['清淡'], can_be_staple: false, has_main_carb: false, allow_extra_carb: false, pairing_mode: 'combo_base' },
+  '鸡蛋':      { meal_role: '蛋白质', meal_structure: 'side', food_category: '蛋类', oil_level: 0, sugar_level: 0, cooking_method: '煮', taste_tags: ['清淡'], can_be_staple: false, has_main_carb: false, allow_extra_carb: false, pairing_mode: 'combo_base' },
   '煮蛋':      { meal_role: '蛋白质', meal_structure: 'side', food_category: '蛋类', oil_level: 0, sugar_level: 0, cooking_method: '煮', taste_tags: ['清淡'], can_be_staple: false, has_main_carb: false, allow_extra_carb: false, pairing_mode: 'combo_base' },
   '煎蛋':      { meal_role: '蛋白质', meal_structure: 'side', food_category: '蛋类', oil_level: 2, sugar_level: 0, cooking_method: '煎', taste_tags: ['香'], can_be_staple: false, has_main_carb: false, allow_extra_carb: false, pairing_mode: 'combo_base' },
   '茶叶蛋':    { meal_role: '蛋白质', meal_structure: 'side', food_category: '蛋类', oil_level: 1, sugar_level: 0, cooking_method: '卤', taste_tags: ['咸'], can_be_staple: false, has_main_carb: false, allow_extra_carb: false, pairing_mode: 'combo_base' },
@@ -2879,11 +2953,15 @@ function comboScoreJS(combo, mt, status, priorItems) {
   var stRule = STATE_RULES_JS[stKey] || null;
   function msOf(d) { return d.meal_structure || (d.ms === 'combo_component' ? 'combo_base' : d.ms) || 'side'; }
 
-  /* ── 五维加权：final = state_fit(主导) + structure + variety + preference + daily_balance ── */
+  /* ── 加权：state_fit 作为「分桶主序键」主导排序，其它维度仅在同一 state_fit 桶内作次级排序 ──
+     设计（对应需求"状态优先级链"）：
+       硬忌口 > 当前状态适配 > 餐食结构合理 > 当天饮食 > 用户偏好 > 多样性 > 随机性
+     - state_fit 每 0.1 一桶（×1000），跨桶时状态差异绝对优先；
+     - 同桶内（state_fit 差异 < 0.1）才由 结构/多样/偏好/当天/真实度 综合分区分；
+     - 普通状态(rule=null, fit 全 0.5) 自动退化为结构/多样分主导，排序仍合理。 */
   var s = 0;
-  // ① state_fit_score：独立维度（0~100），状态差异必须真实改变排序
+  // ① state_fit：仅记录，不直接进 s（最终以分桶主序键形式体现）
   var fit = stateFitScoreJS(combo, stKey);
-  s += Math.round(fit.score * 100);
   // ② structure：餐型结构合理性（正常状态也靠它区分，而不是全靠 state_fit）
   var t = comboTypeSigJS(combo);
   var structScore = 0;
@@ -2939,8 +3017,14 @@ function comboScoreJS(combo, mt, status, priorItems) {
   combo.__realism = realism;
   // 记录状态匹配明细，供推荐解释 / AI 分析读取（同一来源，杜绝文案与排序漂移）
   combo.__stateFit = fit;
-  combo.__final = s;   // 供「换一个」在去重/餐型轮换时仍以质量为基准（而不是只看惩罚）
-  return s;
+  /* final = state_fit 分桶主序键(×1000) + 非状态维度综合分(0~999)
+     例：控油减糖下 清汤面+鸡蛋(fit0.84→桶8, sub80)=8080，肉夹馍(fit0.6→桶6, sub70)=6070，
+         葱油拌面(fit0.15→桶2)=2xxx → 状态真正决定名次，结构/多样分只在同桶内微调。 */
+  var subScore = s;  // s 此时为 结构+多样+偏好+当天+真实度 之和（不含 state）
+  var fitBucket = Math.round((fit.score != null ? fit.score : 0.5) * 10);
+  var finalScore = fitBucket * 1000 + Math.max(0, Math.min(999, Math.round(subScore)));
+  combo.__final = finalScore;   // 供「换一个」在去重/餐型轮换时仍以质量为基准
+  return finalScore;
 }
 // 真实度打分权重：0.5 中性记 0 分；对“不自然”区域（score<0.5）施加地板惩罚，
 // 0.05 → -(30 + 0.45*REALISM_WEIGHT)；REALISM_WEIGHT=100 → -75，足以把“包子+清蒸鱼”压到所有自然组合之下。
@@ -3477,51 +3561,50 @@ function statusKeyOf(statusLabel) {
    warnings：哪里不匹配（供 AI 明说，不圆场）
    评分 = 加权偏好-惩罚（不是命中计数），同一道菜在不同状态得分不同，
    「清蒸鱼」可被多状态接受，但红烧肉/炸鸡在控油减糖与健身增肌的排序会明显不同。 */
+/* 独立状态匹配分：这顿与当前状态的匹配程度（0~1），以及命中的规则明细。
+   matched_rules：为什么匹配（供 AI 读取，AI 不再自己猜）
+   warnings：哪里不匹配（供 AI 明说，不圆场）
+   设计：先算每道菜的 dishStateFit（菜级 fit），再短板聚合为组合 fit。
+   关键：低油低糖的合理餐食（粥/馄饨/鸡蛋/清汤面）在控油减糖下拿高 fit，
+   而「含肉较厚重的轻主食」（肉夹馍）和命中 downrank（葱油拌面）明显更低，
+   让状态真正拉开候选排序，而不是都挤在 0.5 附近。 */
+function dishStateFitJS(d, rule) {
+  var n = d.name, o = oilLevelJS(n), sg = sugarLevelJS(n);
+  var ms = d.meal_structure || d.ms || 'side';
+  var isCarb = ['combo_component','carb_main','complete_meal','with_carb','combo_base','light_meal'].indexOf(ms) >= 0;
+  var role = d.meal_role ? (d.meal_role==='\u86cb\u767d\u8d28'?'protein':d.meal_role==='\u852c\u83dc'?'vegetable':d.meal_role==='\u6c64\u996e'?'soup':d.meal_role==='\u996e\u54c1'?'drink':d.role) : d.role;
+  if (o > rule.maxOil || sg > rule.maxSugar) {
+    var over = Math.max(0, (o - rule.maxOil)) + Math.max(0, (sg - rule.maxSugar));
+    return { fit: Math.round((0.05 + Math.min(0.15, over * 0.05)) * 100) / 100, warn: (sg > rule.maxSugar && sg >= 3 ? '\u504f\u751c' : (o >= 3 ? '\u504f\u6cb9' : '\u504f\u91cd')) + '\uff1a' + n, matched: '' };
+  }
+  var dr = rule.downrankFoods.filter(function (k) { return n.indexOf(k) >= 0; });
+  if (dr.length) return { fit: 0.12, warn: '\u542b' + dr[0] + '\uff1a' + n, matched: '' };
+  if (rule.avoidSpicy && /辣|麻辣|香辣|水煮|干锅|剁椒|泡椒|花椒/.test(n)) return { fit: 0.15, warn: '\u8f9c\u8fa3\uff1a' + n, matched: '' };
+  if (isCarb && rule.stapleDown && rule.stapleDown.some(function (k) { return n.indexOf(k) >= 0; })) return { fit: 0.38, warn: '\u7cbe\u5236\u4e3b\u98df\uff1a' + n, matched: '' };
+  var pf = rule.preferFoods.filter(function (k) { return n.indexOf(k) >= 0; });
+  if (pf.length) return { fit: 0.9, matched: pf[0] + '\uff08' + n + '\uff09' };
+  if (o === 0 && sg === 0) {
+    if (role === 'protein' || role === 'vegetable' || role === 'soup') return { fit: 0.82, matched: (role==='protein'?'\u86cb\u767d\u8d28\u6765\u6e90\uff08'+n+'\uff09':role==='vegetable'?'\u852c\u83dc\uff08'+n+'\uff09':'\u6c64\u7fb1\uff08'+n+'\uff09') };
+    if (/肉|肠|酥|腊|炸/.test(n) && isCarb) return { fit: 0.6, matched: '' };
+    return { fit: 0.72, matched: '' };
+  }
+  if (o <= 1 && sg <= 1) return { fit: 0.6, matched: '' };
+  if (rule.preferRoles && rule.preferRoles.indexOf(role) >= 0) return { fit: 0.72, matched: (role==='protein'?'\u86cb\u767d\u8d28\u6765\u6e90\uff08'+n+'\uff09':role==='vegetable'?'\u852c\u83dc\uff08'+n+'\uff09':'\u6c64\u7fb1\uff08'+n+'\uff09') };
+  return { fit: 0.5, matched: '' };
+}
 function stateFitScoreJS(combo, stKey) {
   var rule = STATE_RULES_JS[stKey];
   if (!rule || !combo || !combo.length) return { score: 0.5, matched: [], warnings: [] };
-  var matched = [], warnings = [], raw = 0;
+  var matched = [], warnings = [], dishFits = [];
   combo.forEach(function (d) {
-    var n = d.name, o = oilLevelJS(n), sg = sugarLevelJS(n);
-    // 兼容实体字段：meal_structure（新）/ ms（旧）都认；light_meal 也算主食类
-    var ms = d.meal_structure || d.ms || 'side';
-    var isCarb = ['combo_component', 'carb_main', 'complete_meal', 'with_carb', 'combo_base', 'light_meal'].indexOf(ms) >= 0;
-    var role = d.meal_role ? (d.meal_role === '蛋白质' ? 'protein' : d.meal_role === '蔬菜' ? 'vegetable' : d.meal_role === '汤饮' ? 'soup' : d.meal_role === '饮品' ? 'drink' : d.role) : d.role;
-    // —— 惩罚：不匹配（权重高，避免“万能清淡菜”在所有状态都拿满分）——
-    var penalized = false;
-    if (o > rule.maxOil || sg > rule.maxSugar) {
-      warnings.push((sg > rule.maxSugar && sg >= 3 ? '偏甜' : (o >= 3 ? '偏油' : '偏重')) + '：' + n);
-      raw -= 40; penalized = true;
-    }
-    var dr = !penalized ? rule.downrankFoods.filter(function (k) { return n.indexOf(k) >= 0; }) : [];
-    if (dr.length) { warnings.push('含' + dr[0] + '：' + n); raw -= 32; penalized = true; }
-    if (!penalized && rule.avoidSpicy && /辣|麻辣|香辣|水煮|干锅|剁椒|泡椒|花椒/.test(n)) {
-      warnings.push('辛辣：' + n); raw -= 30; penalized = true;
-    }
-    if (!penalized && isCarb && rule.stapleDown && rule.stapleDown.some(function (k) { return n.indexOf(k) >= 0; })) {
-      warnings.push('精制主食：' + n); raw -= 24; penalized = true;
-    }
-    // —— 加分：匹配（每道菜最多 1 条 matched，但可叠加 proteinBoost/角色分）——
-    if (!penalized) {
-      var pf = rule.preferFoods.filter(function (k) { return n.indexOf(k) >= 0; });
-      if (pf.length) { matched.push(pf[0] + '（' + n + '）'); raw += 14; }
-      else if (rule.preferRoles && rule.preferRoles.indexOf(role) >= 0) {
-        matched.push(role === 'protein' ? '蛋白质来源（' + n + '）' : (role === 'vegetable' ? '蔬菜（' + n + '）' : (role === 'soup' ? '汤羹（' + n + '）' : n)));
-        raw += 10;
-      }
-      // 高蛋白状态：蛋白质角色拿「基本分 + 强化分」，让增肌/减脂的蛋白菜排序真实更高
-      if (rule.proteinBoost && role === 'protein') {
-        matched.push('高蛋白（' + n + '）');
-        raw += 20;   // 12 强化 + 8 蛋白质基本分
-      }
-      if (isCarb && rule.stapleUp && rule.stapleUp.some(function (k) { return n.indexOf(k) >= 0; })) {
-        matched.push('优选主食（' + n + '）'); raw += 10;
-      }
-    }
+    var r = dishStateFitJS(d, rule);
+    dishFits.push(r.fit);
+    if (r.warn) warnings.push(r.warn);
+    if (r.matched) matched.push(r.matched);
   });
-  // 加权分映射到 0~1：0 分 = 0.5（中性）；分母 140 保证「清蒸鱼套餐」不会轻易封顶 1.0，
-  // 高蛋白/清淡组合与重油组合的分数拉开 50 分以上，排序才真正随状态改变。
-  var score = Math.max(0, Math.min(1, 0.5 + raw / 140));
+  var mn = Math.min.apply(null, dishFits);
+  var avg = dishFits.reduce(function (a, b) { return a + b; }, 0) / dishFits.length;
+  var score = mn * 0.4 + avg * 0.6;
   return { score: Math.round(score * 100) / 100, matched: matched.slice(0, 4), warnings: warnings.slice(0, 3) };
 }
 
@@ -3536,8 +3619,8 @@ function evalStateFitJS(items, statusKey, statusLabel) {
     var o = oilLevelJS(n), s = sugarLevelJS(n);
     if (o > rule.maxOil || s > rule.maxSugar) {
       bad.push({ name: n, why: (s > rule.maxSugar && s >= 3) ? '偏甜' : (o >= 3 ? '偏油' : '偏重') });
-    } else if (o === 0 && /清蒸|清炖|白灼|清炒|凉拌|蒸|煮|炖|汆|上汤/.test(n)) {
-      good.push(n);
+    } else if (o === 0 && s === 0) {
+      good.push(n);  // 低油低糖本身即符合“少油少糖/清淡”方向（粥/馄饨/鸡蛋/清汤面等）
     }
     if (rule.avoidSpicy && /辣|麻辣|香辣|水煮|干锅|剁椒|泡椒|花椒/.test(n)) spicy.push(n);
   });

@@ -71,7 +71,19 @@ for (const st of STATES) {
     ok(`${st.label}/${mt} 每次点击都变化（无连续重复）`, repeats === 0, `连续重复 ${repeats} 次`);
     ok(`${st.label}/${mt} 去重充分（≥8 个不同方案）`, unique.size >= 8, `仅 ${unique.size} 个不同方案`);
     ok(`${st.label}/${mt} 无"单品主餐+米饭/第二主食"`, badCombo.length === 0, badCombo[0]);
-    ok(`${st.label}/${mt} 出现 ≥2 种餐型（非单一米饭套餐）`, typeSet.size >= 2, `餐型: ${[...typeSet].join(',')}`);
+    // 多样性度量：normal（无状态聚集）要求 comboTypeSig 出现 ≥2 种餐型；
+    // 状态主导下高 fit 候选会聚集同类餐型（这是状态适配的预期结果），故改用「主食基底多样性」
+    // —— 验证「换一个」确实在轮换不同主食/主蛋白，而非卡死在同一套。
+    const baseSet = new Set(seq.map(s => {
+      const names = s.split('+');
+      const carb = names.find(n => /小米粥|白粥|玉米|全麦面包|馒头|米饭|面条|米线|包子|馄饨|粥|煎饼|油条|面包/.test(n)) || names[0];
+      return carb;
+    }));
+    if (st.key === 'normal') {
+      ok(`${st.label}/${mt} 出现 ≥2 种餐型（非单一米饭套餐）`, typeSet.size >= 2, `餐型: ${[...typeSet].join(',')}`);
+    } else {
+      ok(`${st.label}/${mt} 状态主导下主食基底多样（≥2 种，轮换未卡死）`, baseSet.size >= 2, `基底: ${[...baseSet].join(',')}`);
+    }
   }
 }
 
